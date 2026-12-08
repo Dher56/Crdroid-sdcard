@@ -1,0 +1,248 @@
+name: Build crDroid 11 SD Card Pack (riva)
+
+on:
+  workflow_dispatch:
+    inputs:
+      rom_url:
+        description: "URL crDroidAndroid-11.0-20250629-Mi8937_4_19-v7.53-security.zip"
+        required: true
+        default: "https://downloads.sourceforge.net/project/crdroid7-mi8937/ROM/crDroidAndroid-11.0-20250629-Mi8937_4_19-v7.53-security.zip"
+        type: string
+      sys_part:
+        description: "Partisi SD card untuk system"
+        required: true
+        default: "mmcblk1p2"
+        type: string
+      ven_part:
+        description: "Partisi SD card untuk vendor"
+        required: true
+        default: "mmcblk1p3"
+        type: string
+      data_part:
+        description: "Partisi SD card untuk userdata"
+        required: true
+        default: "mmcblk1p4"
+        type: string
+      cache_part:
+        description: "Partisi SD card untuk cache"
+        required: true
+        default: "mmcblk1p5"
+        type: string
+
+jobs:
+  repack-crdroid-sd:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            brotli \
+            python3 \
+            e2fsprogs \
+            android-sdk-libsparse-utils \
+            file \
+            unzip \
+            curl \
+            cpio \
+            gzip \
+            lz4
+
+          mkdir -p tools work/rom work/out work/mnt_ven work/boot
+          curl -fL "https://raw.githubusercontent.com/xpirt/sdat2img/master/sdat2img.py" -o tools/sdat2img.py
+          chmod +x tools/sdat2img.py
+
+          curl -fL "https://github.com/topjohnwu/Magisk/releases/latest/download/app-release.apk" -o tools/magisk.apk
+          unzip -j tools/magisk.apk "lib/x86_64/libmagiskboot.so" -d tools/
+          mv tools/libmagiskboot.so tools/magiskboot
+          chmod +x tools/magiskboot
+
+      - name: Download and extract crDroid ZIP
+        run: |
+          FALLBACK_URL="https://downloads.sourceforge.net/project/crdroid7-mi8937/ROM/crDroidAndroid-11.0-20250629-Mi8937_4_19-v7.53-security.zip"
+          curl -fL -A "Mozilla/5.0" "${{ inputs.rom_url }}" -o work/rom.zip || \
+            curl -fL -A "Mozilla/5.0" "${FALLBACK_URL}" -o work/rom.zip
+          unzip -tq work/rom.zip || curl -fL -A "Mozilla/5.0" "${FALLBACK_URL}" -o work/rom.zip
+          unzip -q work/rom.zip -d work/rom
+          ls -lh work/rom
+
+      - name: Convert system and vendor to raw ext4 images
+        run: |
+          cd work/rom
+          [ -f system.new.dat.br ] && brotli -d system.new.dat.br -o system.new.dat
+          [ -f vendor.new.dat.br ] && brotli -d vendor.new.dat.br -o vendor.new.dat
+
+          python3 ../../tools/sdat2img.py system.transfer.list system.new.dat ../out/system_raw.img
+          python3 ../../tools/sdat2img.py vendor.transfer.list vendor.new.dat ../out/vendor_raw.img
+
+          if file ../out/system_raw.img | grep -qi "sparse"; then
+            simg2img ../out/system_raw.img ../out/system-sd.img
+          else
+            mv ../out/system_raw.img ../out/system-sd.img
+          fi
+
+          if file ../out/vendor_raw.img | grep -qi "sparse"; then
+            simg2img ../out/vendor_raw.img ../out/vendor-sd.img
+          else
+            mv ../out/vendor_raw.img ../out/vendor-sd.img
+          fi
+
+          rm -f ../out/system_raw.img ../out/vendor_raw.img
+          e2fsck -fy ../out/system-sd.img || true
+          e2fsck -fy ../out/vendor-sd.img || true
+          ls -lh ../out/*.img
+
+      - name: Patch vendor fstab and touchscreen driver
+        run: |
+          SYS_DEV="/dev/block/${{ inputs.sys_part }}"
+          VEN_DEV="/dev/block/${{ inputs.ven_part }}"
+          DATA_DEV="/dev/block/${{ inputs.data_part }}"
+          CACHE_DEV="/dev/block/${{ inputs.cache_part }}"
+
+          sudo mount -o loop,rw work/out/vendor-sd.img work/mnt_ven
+
+          sudo find work/mnt_ven/etc -maxdepth 2 -name "fstab*" | while read -r FSTAB; do
+            sudo python3 - "$FSTAB" "$SYS_DEV" "$VEN_DEV" "$DATA_DEV" "$CACHE_DEV" <<'PY'
+import sys, re
+
+path, sys_dev, ven_dev, data_dev, cache_dev = sys.argv[1:6]
+with open(path, "r", encoding="utf-8", errors="ignore") as f:
+    lines = f.readlines()
+
+out = []
+for line in lines:
+    stripped = line.strip()
+    if not stripped or stripped.startswith("#"):
+        out.append(line)
+        continue
+    parts = re.split(r'\s+', stripped)
+    if len(parts) >= 5:
+        mnt = parts[1]
+        if mnt in ("/", "/system", "/system_root"):
+            parts[0] = sys_dev
+        elif mnt == "/vendor":
+            parts[0] = ven_dev
+        elif mnt == "/data":
+            parts[0] = data_dev
+        elif mnt == "/cache":
+            parts[0] = cache_dev
+
+        flags = [fl for fl in parts[3].split(",") if not fl.startswith(("verify", "avb", "forceencrypt", "fileencryption", "encryptable", "keydirectory", "inlinecrypt"))]
+        parts[3] = ",".join(flags) if flags else "defaults"
+
+        fsmgr = [fl for fl in parts[4].split(",") if not fl.startswith(("verify", "avb", "forceencrypt", "fileencryption", "encryptable", "keydirectory", "quota"))]
+        parts[4] = ",".join(fsmgr) if fsmgr else "wait"
+
+        line = "\t".join(parts) + "\n"
+    out.append(line)
+
+with open(path, "w", encoding="utf-8") as f:
+    f.writelines(out)
+PY
+          done
+
+          sudo mkdir -p work/mnt_ven/bin work/mnt_ven/etc/init
+          sudo tee work/mnt_ven/bin/disable_ghost_touch.sh > /dev/null <<'SH'
+#!/vendor/bin/sh
+sleep 2
+if [ -e /sys/bus/i2c/drivers/edt_ft5x06/1-0038 ]; then
+  echo "1-0038" > /sys/bus/i2c/drivers/edt_ft5x06/unbind 2>/dev/null
+fi
+SH
+          sudo chmod 0755 work/mnt_ven/bin/disable_ghost_touch.sh
+
+          sudo tee work/mnt_ven/etc/init/disable_ghost_touch.rc > /dev/null <<'RC'
+on boot
+    exec u:r:vendor_init:s0 -- /vendor/bin/sh /vendor/bin/disable_ghost_touch.sh
+
+on property:sys.boot_completed=1
+    exec u:r:vendor_init:s0 -- /vendor/bin/sh /vendor/bin/disable_ghost_touch.sh
+RC
+          sudo chmod 0644 work/mnt_ven/etc/init/disable_ghost_touch.rc
+
+          sync
+          sudo umount work/mnt_ven
+
+      - name: Patch boot.img for SD card boot
+        run: |
+          SYS_DEV="/dev/block/${{ inputs.sys_part }}"
+          VEN_DEV="/dev/block/${{ inputs.ven_part }}"
+          DATA_DEV="/dev/block/${{ inputs.data_part }}"
+          CACHE_DEV="/dev/block/${{ inputs.cache_part }}"
+
+          cp work/rom/boot.img work/boot/boot.img
+          cd work/boot
+          ../../tools/magiskboot unpack boot.img
+
+          if [ -f header ]; then
+            CUR_CMD=$(grep -E '^cmdline=' header | cut -d'=' -f2- || true)
+            if ! echo "$CUR_CMD" | grep -q "rootwait"; then
+              NEW_CMD="${CUR_CMD} rootwait"
+              sed -i "s|^cmdline=.*|cmdline=${NEW_CMD}|" header
+            fi
+          fi
+
+          if [ -f ramdisk.cpio ]; then
+            mkdir -p ramdisk_dir
+            cd ramdisk_dir
+            cpio -idmv < ../ramdisk.cpio || true
+
+            find . -name "fstab*" | while read -r FSTAB; do
+              python3 - "$FSTAB" "$SYS_DEV" "$VEN_DEV" "$DATA_DEV" "$CACHE_DEV" <<'PY'
+import sys, re
+
+path, sys_dev, ven_dev, data_dev, cache_dev = sys.argv[1:6]
+with open(path, "r", encoding="utf-8", errors="ignore") as f:
+    lines = f.readlines()
+
+out = []
+for line in lines:
+    stripped = line.strip()
+    if not stripped or stripped.startswith("#"):
+        out.append(line)
+        continue
+    parts = re.split(r'\s+', stripped)
+    if len(parts) >= 5:
+        mnt = parts[1]
+        if mnt in ("/", "/system", "/system_root"):
+            parts[0] = sys_dev
+        elif mnt == "/vendor":
+            parts[0] = ven_dev
+        elif mnt == "/data":
+            parts[0] = data_dev
+        elif mnt == "/cache":
+            parts[0] = cache_dev
+
+        flags = [fl for fl in parts[3].split(",") if not fl.startswith(("verify", "avb", "forceencrypt", "fileencryption", "encryptable", "keydirectory", "inlinecrypt"))]
+        parts[3] = ",".join(flags) if flags else "defaults"
+
+        fsmgr = [fl for fl in parts[4].split(",") if not fl.startswith(("verify", "avb", "forceencrypt", "fileencryption", "encryptable", "keydirectory", "quota"))]
+        parts[4] = ",".join(fsmgr) if fsmgr else "wait"
+
+        line = "\t".join(parts) + "\n"
+    out.append(line)
+
+with open(path, "w", encoding="utf-8") as f:
+    f.writelines(out)
+PY
+            done
+
+            find . | cpio -o -H newc > ../ramdisk.cpio
+            cd ..
+          fi
+
+          ../../tools/magiskboot repack boot.img ../out/boot-sd.img
+          ls -lh ../out/boot-sd.img
+
+      - name: Pack SD card images
+        run: |
+          tar -czf work/crdroid-riva-sdcard-pack.tar.gz -C work/out boot-sd.img system-sd.img vendor-sd.img
+          ls -lh work/crdroid-riva-sdcard-pack.tar.gz
+
+      - name: Upload SD card pack artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: crdroid-riva-sdcard-pack
+          path: work/crdroid-riva-sdcard-pack.tar.gz
